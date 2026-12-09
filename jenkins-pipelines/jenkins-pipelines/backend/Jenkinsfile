@@ -1,0 +1,268 @@
+pipeline {
+    agent any
+
+    parameters {
+        string(
+            name: 'AWS_REGION',
+            defaultValue: 'ap-south-1',
+            description: 'AWS Region'
+        )
+
+        string(
+            name: 'CLUSTER_NAME',
+            defaultValue: 'cluster1',
+            description: 'EKS Cluster Name'
+        )
+    }
+
+    environment {
+        NAMESPACE = 'student-app'
+        DH_USER = 'mohitl07'
+        IMAGE_TAG = "${BUILD_NUMBER}"
+        IMAGE_NAME = 'backend'
+    }
+
+    stages {
+
+        stage('Git Checkout') {
+            steps {
+                checkout scm
+                echo 'Git checkout successful'
+            }
+        }
+
+        stage('Maven Build') {
+            steps {
+                dir('backend') {
+                    sh '''
+                        set -e
+
+                        echo "===== JAVA VERSION ====="
+                        java -version
+
+                        echo "===== MAVEN VERSION ====="
+                        mvn -version
+
+                        echo "===== MAVEN BUILD ====="
+                        mvn clean package -DskipTests
+
+                        echo "===== MAVEN BUILD SUCCESS ====="
+                    '''
+                }
+            }
+        }
+
+        stage('AWS Authentication') {
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-cred'
+                    ]
+                ]) {
+                    sh '''
+                        set -e
+
+                        export AWS_DEFAULT_REGION="$AWS_REGION"
+                        export AWS_PAGER=""
+
+                        echo "===== AWS IDENTITY ====="
+                        aws sts get-caller-identity
+
+                        echo "===== EKS CLUSTER STATUS ====="
+                        aws eks describe-cluster \
+                            --name "$CLUSTER_NAME" \
+                            --region "$AWS_REGION" \
+                            --query "cluster.status" \
+                            --output text
+                    '''
+                }
+            }
+        }
+
+        stage('Configure EKS') {
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-cred'
+                    ]
+                ]) {
+                    sh '''
+                        set -e
+
+                        export AWS_DEFAULT_REGION="$AWS_REGION"
+                        export AWS_PAGER=""
+
+                        echo "===== UPDATE KUBECONFIG ====="
+                        aws eks update-kubeconfig \
+                            --name "$CLUSTER_NAME" \
+                            --region "$AWS_REGION"
+
+                        echo "===== CHECK NODES ====="
+                        kubectl get nodes
+
+                        echo "===== APPLY NAMESPACE ====="
+                        kubectl apply -f kubernetes/base/00-namespace.yaml
+
+                        kubectl get namespace "$NAMESPACE"
+                    '''
+                }
+            }
+        }
+
+        stage('Docker Build and Push') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_PASS'
+                    )
+                ]) {
+                    sh '''
+                        set -e
+
+                        echo "===== DISK SPACE ====="
+                        df -h
+
+                        echo "===== DOCKER STORAGE ====="
+                        docker system df
+
+                        echo "===== CLEAN BUILD CACHE ====="
+                        docker builder prune -af
+
+                        echo "===== CLEAN UNUSED IMAGES ====="
+                        docker image prune -af
+
+                        echo "===== CLEAN UNUSED RESOURCES ====="
+                        docker system prune -af
+
+                        echo "===== DOCKER LOGIN ====="
+                        echo "$DOCKER_PASS" | docker login \
+                            -u "$DOCKER_USER" \
+                            --password-stdin
+
+                        echo "===== BUILD BACKEND IMAGE ====="
+                        docker build \
+                            -t "$DOCKER_USER/backend:$IMAGE_TAG" \
+                            -t "$DOCKER_USER/backend:latest" \
+                            backend
+
+                        echo "===== PUSH VERSIONED IMAGE ====="
+                        docker push "$DOCKER_USER/backend:$IMAGE_TAG"
+
+                        echo "===== PUSH LATEST IMAGE ====="
+                        docker push "$DOCKER_USER/backend:latest"
+
+                        docker logout
+
+                        echo "===== DOCKER IMAGE PUSH SUCCESS ====="
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy Backend') {
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-cred'
+                    ]
+                ]) {
+                    sh '''
+                        set -e
+
+                        export AWS_DEFAULT_REGION="$AWS_REGION"
+                        export AWS_PAGER=""
+
+                        echo "===== UPDATE KUBECONFIG ====="
+                        aws eks update-kubeconfig \
+                            --region "$AWS_REGION" \
+                            --name "$CLUSTER_NAME"
+
+                        echo "===== APPLY CONFIGMAP ====="
+                        kubectl apply -f kubernetes/base/01-configmap.yaml
+
+                        echo "===== APPLY BACKEND SERVICE ====="
+                        kubectl apply -f kubernetes/base/06-backend-service.yaml
+
+                        echo "===== APPLY BACKEND DEPLOYMENT ====="
+                        kubectl apply -f kubernetes/base/07-backend-deployment-template.yaml
+
+                        echo "===== UPDATE BACKEND IMAGE ====="
+                        kubectl set image deployment/backend \
+                            backend="$DH_USER/backend:$IMAGE_TAG" \
+                            -n "$NAMESPACE"
+
+                        echo "===== APPLY BACKEND HPA ====="
+                        kubectl apply -f kubernetes/base/08-backend-hpa.yaml
+
+                        echo "===== APPLY ALB INGRESS ====="
+                        kubectl apply -f kubernetes/base/ingress.yaml
+
+                        echo "===== BACKEND DEPLOYMENT YAML APPLIED ====="
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Backend') {
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-cred'
+                    ]
+                ]) {
+                    sh '''
+                        set -e
+
+                        export AWS_DEFAULT_REGION="$AWS_REGION"
+                        export AWS_PAGER=""
+
+                        echo "===== WAIT FOR BACKEND ROLLOUT ====="
+                        kubectl rollout status deployment/backend \
+                            -n "$NAMESPACE" \
+                            --timeout=300s
+
+                        echo "===== BACKEND PODS ====="
+                        kubectl get pods -n "$NAMESPACE" -o wide
+
+                        echo "===== BACKEND DEPLOYMENT ====="
+                        kubectl get deployment backend -n "$NAMESPACE"
+
+                        echo "===== BACKEND SERVICE ====="
+                        kubectl get svc backend-service -n "$NAMESPACE"
+
+                        echo "===== BACKEND ENDPOINTS ====="
+                        kubectl get endpoints backend-service -n "$NAMESPACE"
+
+                        echo "===== BACKEND HPA ====="
+                        kubectl get hpa -n "$NAMESPACE"
+
+                        echo "===== INGRESS ====="
+                        kubectl get ingress -n "$NAMESPACE"
+
+                        echo "===== BACKEND VERIFICATION SUCCESS ====="
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            echo 'Backend pipeline execution completed.'
+        }
+
+        success {
+            echo 'Backend deployment successful!'
+        }
+
+        failure {
+            echo 'Backend deployment failed. Check the failed stage logs.'
+        }
+    }
+}

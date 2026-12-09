@@ -1,0 +1,260 @@
+pipeline {
+
+    agent any
+
+    // ================= PARAMETERS =================
+
+    parameters {
+        string(
+            name: 'AWS_REGION',
+            defaultValue: 'ap-south-1',
+            description: 'AWS Region'
+        )
+
+        string(
+            name: 'CLUSTER_NAME',
+            defaultValue: 'cluster1',
+            description: 'EKS Cluster Name'
+        )
+    }
+
+    // ================= ENVIRONMENT =================
+
+    environment {
+        NAMESPACE = 'student-app'
+        IMAGE_TAG = "${BUILD_NUMBER}"
+    }
+
+    // ================= STAGES =================
+
+    stages {
+
+        // 1. Git Checkout
+        stage('Git Checkout') {
+            steps {
+                checkout scm
+                echo 'Git checkout successful'
+            }
+        }
+
+        // 2. AWS Authentication
+        stage('AWS Authentication') {
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-cred'
+                    ]
+                ]) {
+                    sh '''
+                        set -e
+
+                        export AWS_DEFAULT_REGION="$AWS_REGION"
+                        export AWS_PAGER=""
+
+                        echo "===== AWS REGION ====="
+                        echo "$AWS_REGION"
+
+                        echo "===== AWS IDENTITY ====="
+                        aws sts get-caller-identity
+
+                        echo "===== UPDATE KUBECONFIG ====="
+                        aws eks update-kubeconfig \
+                            --name "$CLUSTER_NAME" \
+                            --region "$AWS_REGION"
+
+                        echo "===== CHECK EKS NODES ====="
+                        kubectl get nodes
+                    '''
+                }
+            }
+        }
+
+        // 3. Configure Frontend Environment
+        stage('Configure Frontend Environment') {
+            steps {
+                sh '''
+                    set -e
+
+                    echo "===== CONFIGURE FRONTEND API URL ====="
+
+                    printf 'VITE_API_URL=/api\\n' > frontend/.env
+
+                    echo "===== FRONTEND ENVIRONMENT ====="
+                    cat frontend/.env
+                '''
+            }
+        }
+
+        // 4. Docker Build and Push
+        stage('Docker Build and Push') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DH_USER',
+                        passwordVariable: 'DH_PASS'
+                    )
+                ]) {
+                    sh '''
+                        set -e
+
+                        echo "===== DOCKER LOGIN ====="
+
+                        echo "$DH_PASS" | docker login \
+                            -u "$DH_USER" \
+                            --password-stdin
+
+                        echo "===== BUILD FRONTEND IMAGE ====="
+
+                        docker build \
+                            -t "$DH_USER/frontend:$IMAGE_TAG" \
+                            -t "$DH_USER/frontend:latest" \
+                            frontend
+
+                        echo "===== PUSH VERSIONED IMAGE ====="
+
+                        docker push "$DH_USER/frontend:$IMAGE_TAG"
+
+                        echo "===== PUSH LATEST IMAGE ====="
+
+                        docker push "$DH_USER/frontend:latest"
+
+                        docker logout
+
+                        echo "===== DOCKER PUSH SUCCESS ====="
+                    '''
+                }
+            }
+        }
+
+        // 5. Deploy Frontend to EKS
+        stage('Deploy Frontend') {
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-cred'
+                    ],
+                    usernamePassword(
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DH_USER',
+                        passwordVariable: 'DH_PASS'
+                    )
+                ]) {
+                    sh '''
+                        set -e
+
+                        export AWS_DEFAULT_REGION="$AWS_REGION"
+                        export AWS_PAGER=""
+
+                        echo "===== UPDATE KUBECONFIG ====="
+
+                        aws eks update-kubeconfig \
+                            --name "$CLUSTER_NAME" \
+                            --region "$AWS_REGION"
+
+                        echo "===== CHECK FRONTEND YAML FILES ====="
+
+                        test -f kubernetes/base/09-frontend-deployment-template.yaml
+                        test -f kubernetes/base/10-frontend-service.yaml
+
+                        echo "===== APPLY FRONTEND SERVICE ====="
+
+                        kubectl apply \
+                            -f kubernetes/base/10-frontend-service.yaml
+
+                        echo "===== APPLY FRONTEND DEPLOYMENT ====="
+
+                        kubectl apply \
+                            -f kubernetes/base/09-frontend-deployment-template.yaml
+
+                        echo "===== UPDATE FRONTEND IMAGE ====="
+
+                        kubectl set image deployment/frontend \
+                            frontend="$DH_USER/frontend:$IMAGE_TAG" \
+                            -n "$NAMESPACE"
+
+                        echo "===== WAIT FOR FRONTEND ROLLOUT ====="
+
+                        kubectl rollout status deployment/frontend \
+                            -n "$NAMESPACE" \
+                            --timeout=300s
+
+                        echo "===== FRONTEND DEPLOYMENT SUCCESS ====="
+                    '''
+                }
+            }
+        }
+
+        // 6. Verify Frontend
+        stage('Verify Frontend') {
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-cred'
+                    ]
+                ]) {
+                    sh '''
+                        set -e
+
+                        export AWS_DEFAULT_REGION="$AWS_REGION"
+                        export AWS_PAGER=""
+
+                        echo "===== FRONTEND PODS ====="
+
+                        kubectl get pods \
+                            -n "$NAMESPACE" \
+                            -l app=frontend \
+                            -o wide
+
+                        echo "===== FRONTEND DEPLOYMENT ====="
+
+                        kubectl get deployment frontend \
+                            -n "$NAMESPACE"
+
+                        echo "===== FRONTEND SERVICE ====="
+
+                        kubectl get svc frontend-service \
+                            -n "$NAMESPACE"
+
+                        echo "===== FRONTEND ENDPOINTS ====="
+
+                        kubectl get endpoints frontend-service \
+                            -n "$NAMESPACE"
+
+                        echo "===== ALB INGRESS ADDRESS ====="
+
+                        kubectl get ingress student-app-ingress \
+                            -n "$NAMESPACE" \
+                            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+
+                        echo ""
+
+                        echo "===== FRONTEND VERIFICATION COMPLETE ====="
+                    '''
+                }
+            }
+        }
+    }
+
+    // ================= POST ACTIONS =================
+
+    post {
+
+        always {
+            sh 'docker logout || true'
+            echo 'Frontend pipeline execution completed.'
+        }
+
+        success {
+            echo 'Frontend deployment successful!'
+        }
+
+        failure {
+            echo 'Frontend deployment failed. Check the failed stage logs.'
+        }
+    }
+}
+
