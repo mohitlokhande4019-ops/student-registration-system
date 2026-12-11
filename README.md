@@ -1,4 +1,4 @@
-# 🎓 Student Registration System | CloudBlitz
+# 🎓 Student Registration System
 
 A full-stack Student Registration System deployed on **Amazon EKS** using Docker, Kubernetes, Jenkins CI/CD and MariaDB.
 
